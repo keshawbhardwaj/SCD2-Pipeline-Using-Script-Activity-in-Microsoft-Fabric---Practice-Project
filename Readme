@@ -1,0 +1,107 @@
+## SCD2 Pipeline Project
+Step 1: Load Raw Data into Lakehouse
+
+The pattern is:
+1. Source → Lakehouse table (delta/parquet).
+2. Ingest → Use COPY INTO to load Lakehouse data into a staging table in the Warehouse.
+3. Transform → Run SCD2 logic with MERGE between staging and target dimension.
+
+1. Open Microsoft Fabric and navigate to your Lakehouse.
+2. Upload the generated CSV file (e.g., raw_customer.csv') using the 'Upload' option.
+3. Confirm the file is available under the 'Files' section in the Lakehouse.
+Step 2: Create Stage and Mart Tables in Fabric Warehouse
+Run the following SQL scripts in your Fabric Warehouse to create the stage and mart tables.
+Stage Table Script
+
+-- Staging Table
+CREATE TABLE dbo.STG_Customers (
+    CustomerID VARCHAR(50),
+    Name VARCHAR(100),
+    City VARCHAR(100),
+    State VARCHAR(100),
+    row_hash VARCHAR(64)
+);
+
+ 
+Mart Table Script
+CREATE TABLE  dbo.DIM_Customers_SCD2 (
+    surrogate_key INT,
+    CustomerID VARCHAR(50),
+    Name VARCHAR(100),
+    City VARCHAR(100),
+    State VARCHAR(100),
+    effective_from DATE,
+    effective_to DATE,
+    is_current INT,
+    row_hash VARCHAR(64)
+);
+
+Step 3: Load Data from Lakehouse into Staging (Script Activity)
+
+Script 1 : Truncate table TRUNCATE TABLE dbo.STG_Customers;
+ 
+Script 2: Insert Stage Data from Raw
+
+-- Step 1: Insert data from source (Lakehouse) to staging table
+INSERT INTO dbo.STG_Customers (CustomerID, Name, City, State)
+SELECT CustomerID, Name, City, State
+FROM Practice_LH.dbo.raw_customer;
+-- Step 2: Generate hash for change tracking (SCD2 or deduplication)
+UPDATE dbo.STG_Customers
+SET row_hash = CONVERT(NVARCHAR(64),
+                       HASHBYTES('SHA2_256',
+                                 CONCAT(CustomerID, Name, City, State)), 2);
+
+Create a Control Table for Surrogate Key Checking:
+
+CREATE TABLE dbo.DIM_CUSTOMER_KEY_CONTROL (
+    TABLE_NAME VARCHAR(100),
+    LAST_KEY BIGINT
+);
+
+INSERT INTO dbo.DIM_CUSTOMER_KEY_CONTROL (TABLE_NAME, LAST_KEY)
+VALUES ('DIM_Customers_SCD2', 0);
+
+Create SCD2 Stage to Target Pipeline with Script:
+
+
+DECLARE @CurrentKey BIGINT;
+
+SELECT @CurrentKey = LAST_KEY
+FROM dbo.DIM_CUSTOMER_KEY_CONTROL
+WHERE TABLE_NAME = 'DIM_Customers_SCD2';
+
+-- Step 2a: Expire old rows (same as before)
+MERGE dbo.DIM_Customers_SCD2 AS tgt
+USING dbo.STG_Customers AS src
+ON tgt.CustomerID = src.CustomerID AND tgt.is_current = 1
+WHEN MATCHED AND tgt.row_hash <> src.row_hash THEN
+    UPDATE SET 
+        tgt.effective_to = CAST(GETDATE() AS DATE),
+        tgt.is_current = 0;
+
+-- Step 2b: Insert new/changed rows with manual surrogate key
+INSERT INTO dbo.DIM_Customers_SCD2
+    (surrogate_key, CustomerID, Name, City, State, effective_from, effective_to, is_current, row_hash)
+SELECT
+    ROW_NUMBER() OVER (ORDER BY CustomerID) + @CurrentKey AS surrogate_key,
+    CustomerID,
+    Name,
+    City,
+    State,
+    CAST(GETDATE() AS DATE),
+    '9999-12-31',
+    1,
+    row_hash
+FROM dbo.STG_Customers src
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM dbo.DIM_Customers_SCD2 tgt
+    WHERE tgt.CustomerID = src.CustomerID
+      AND tgt.is_current = 1
+      AND tgt.row_hash = src.row_hash
+);
+
+UPDATE dbo.DIM_CUSTOMER_KEY_CONTROL
+SET LAST_KEY = (SELECT MAX(surrogate_key) FROM dbo.DIM_Customers_SCD2)
+WHERE TABLE_NAME = 'DIM_Customers_SCD2';
